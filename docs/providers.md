@@ -1,81 +1,83 @@
 # Providers
 
-> Planning document. No code exists yet. This doc describes the provider layer —
-> the part of the design that talks to the AI models — so the code can be written
-> against it rather than improvised.
-
-I want Sarthi to work with several AI models through one chat window, without the
-chat code knowing which provider is answering. The provider layer is the one place
-that knows about Gemini, Groq and OpenRouter. Everything above it — the UI, the API
-routes, the database — talks to a single interface.
+The provider layer is the one place that knows about Gemini, Groq and
+OpenRouter. Everything above it — UI, API routes, database — talks to a
+single interface.
 
 ## The adapter interface
 
-One interface, one adapter per provider:
-
 ```
-sendMessage(messages, options) -> stream of tokens + usage
+streamChat(messages, options) -> stream of tokens, then usage
 ```
 
-- `messages` is the conversation history the API passes down: the system prompt
-  from the active preset, then the user and assistant messages so far.
-- `options` carries the model, the generation parameters, and a way to stop the
-  stream.
-- The stream yields text tokens as they arrive, then a final usage record with
-  the prompt and completion token counts.
+- `messages` is the history the API passes down: the system prompt from
+  the active preset/mode, then user and assistant messages, truncated to
+  the model's context budget.
+- `options` carries the model, generation parameters, and an abort
+  signal for the Stop button.
+- The stream yields text tokens as they arrive, then a final usage
+  record (prompt + completion tokens).
 
-Adding a model means adding an adapter behind this interface. The UI and the
-database never change when a model is added — that is the whole point, and it is
-the pattern the reference product (LibreChat) is built on.
+Adapters: Gemini (native REST + SSE), one OpenAI-compatible adapter
+serving Groq and OpenRouter, and a deterministic mock used for demo mode
+and tests. Adding a model is a catalog entry; adding a provider is one
+adapter. The UI and database never change.
 
-## Provider order
+## Provider order and models
 
-| Order | Provider | Why |
-|---|---|---|
-| 1 | Gemini | First adapter. Free tier, so the app is usable from day one without paying for API calls. |
-| 2 | Groq | Second adapter. Fast responses on its free tier, and a fallback when Gemini is down or rate-limited. |
-| 3 | OpenRouter | Later. It speaks the OpenAI-compatible shape, so one adapter covers the many models behind it. |
+| Order | Provider | Models | Why |
+|---|---|---|---|
+| 1 | Gemini | `gemini-3.5-flash-lite` (default), `gemini-helium` (strong, rationed) | Best free quality; usable from day one without paying |
+| 2 | Groq | `openai/gpt-oss-120b`, `openai/gpt-oss-20b` | Very fast; fallback when Gemini is down or rate-limited |
+| 3 | OpenRouter | `openrouter/free` | Breadth of free models behind one endpoint; last resort |
 
-Gemini first is a deliberate choice: the app has to work for students who will
-not pay for a subscription, and the free tier is what makes that possible. Groq
-comes next for speed and as a second source; OpenRouter last because its value is
-breadth, not the core chat experience.
+Free tiers limit rate and scale, not quality — but the limits are real
+and shared across the whole app (roughly: Gemini Flash-Lite ~500
+requests/day, the strongest Gemini model ~20/day, Groq ~100/day,
+OpenRouter ~50/day; providers change these and Google no longer
+publishes exact numbers, so Gemini model ids are env-overridable).
+That is why the strongest model is never picked automatically, why
+per-user daily budgets exist, and why chat titles are derived locally
+instead of burning a request.
 
-## Fallback
+## Fallback and smart routing
 
-If a provider fails — down, timed out, rate-limited — the adapter layer can fall
-back to the next provider instead of failing the chat outright. The user sees a
-clean error message and a Retry button, never a spinner that runs forever. The
-fallback is the reliability twin of the ₹ smart-routing feature: routing picks the
-cheapest provider that can handle the task, fallback picks the next one that is
-actually up.
+If a provider fails before the first token — down, timed out,
+rate-limited — the layer falls back to the next provider instead of
+failing the chat. Mid-stream failure saves the partial answer and shows
+a clean error with Retry. Smart routing is the twin: on Auto, simple
+questions go to a fast model and hard ones (coding, interviews, long
+answers) to a strong one. Only free models ever appear in any fallback
+list — a paid model in a fallback chain would silently bill.
 
 ## Keys live on the server only
 
-API keys live only in the server `.env`. The browser never sees them — all AI
-calls go through my Express API, which enforces login plus per-user rate limits
-and daily token budgets. A key can never be stolen from the frontend because the
-frontend never has one.
+API keys live only in the server environment. The browser never sees
+them; all AI calls go through the Express API, which enforces login plus
+per-user rate limits and daily budgets. With no keys at all, the mock
+provider answers and the UI shows a demo-mode banner.
 
 ## Token and ₹ cost tracking
 
-Provider responses include usage — prompt tokens and completion tokens. I store
-those counts per message, and compute the estimated ₹ cost as tokens × the model's
-price from a static price table. The counts are aggregated per user per day into a
-UsageRecord, which drives the daily budget meter in the UI and the per-user budget
-check the API runs before each call. Cost is visible, not a surprise: the same
-records feed the ₹ smart-routing feature, which sends simple questions to a
-cheap/fast model and hard ones (coding, interviews) to the strong model.
+Providers report usage; I store it per message and estimate ₹ cost from
+a static price table (an equivalent-paid-cost estimate — free tiers
+cost ₹0). Daily aggregates drive the budget meter and the pre-call
+budget check. Cost is visible, not a surprise.
+
+## Privacy
+
+Free-tier providers may use prompts to improve their models (Gemini's
+free tier does). The UI says so plainly and tells users not to paste
+sensitive personal data.
 
 ## Testing
 
-I test the chat feature without spending API money by mocking the provider
-adapter: a fake stream of chunks, so tests can assert saving, the streaming format
-and the error paths deterministically. Mocking the provider is a deliberate choice
-— real calls would make tests slow, flaky and expensive.
+Chat is tested with the mock adapter: a fake stream of chunks, so tests
+assert saving, streaming format, budgets and error paths
+deterministically, at zero API cost. Fallback is unit-tested with fake
+adapters.
 
 ## Related docs
 
-- `architecture.md` — the overall design; this doc expands its adapter-pattern section.
+- `architecture.md` — the overall design.
 - `features.md` — the feature list, including ₹ smart routing.
-- `roadmap.md` — the build roadmap.
