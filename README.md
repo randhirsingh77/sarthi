@@ -4,7 +4,7 @@ An AI chat app for Indian students and job-seekers.
 
 I'm building Sarthi by taking the concept from [LibreChat](https://github.com/danny-avila/LibreChat) — a self-hosted, multi-model AI chat interface — and scoping it down to what students and job-seekers in India actually need every day: study help, exam answers, and job preparation, with costs kept visible in rupees.
 
-> **Status:** Planning. No code yet; this repo currently holds the design docs. LibreChat is my reference for features and architecture — all code here will be my own, written from scratch.
+> **Status:** In active development. The design docs are in `docs/`; code is landing piece by piece. LibreChat is my reference for features and architecture — all code here is my own, written from scratch.
 
 ## What it will do
 
@@ -40,4 +40,4 @@ Real RAG, agents/MCP, code interpreter, image generation, SSO, and an admin pane
 
 ## License
 
-MIT — see `LICENSE` (to be added with the first code).
+MIT — see `LICENSE`.
