@@ -34,4 +34,26 @@ export const config = {
   dailyTokenBudget: (): number => envInt('DAILY_TOKEN_BUDGET', 200_000),
   dailyRequestBudget: (): number => envInt('DAILY_REQUEST_BUDGET', 100),
   isProduction: (): boolean => env('NODE_ENV') === 'production',
+  // Auth rate limits (middleware/rateLimit.ts). Window shared by all auth
+  // limiters; a max of 0 disables that limiter.
+  authRateLimitWindowMs: (): number => envInt('AUTH_RATE_LIMIT_WINDOW_MS', 15 * 60 * 1000),
+  authRegisterRateLimitMax: (): number => envInt('AUTH_REGISTER_RATE_LIMIT_MAX', 30),
+  // Failed logins per IP+email; successful logins are refunded.
+  authLoginRateLimitMax: (): number => envInt('AUTH_LOGIN_RATE_LIMIT_MAX', 10),
+  // Failed logins per IP across all emails (credential-stuffing guard).
+  authLoginIpRateLimitMax: (): number => envInt('AUTH_LOGIN_IP_RATE_LIMIT_MAX', 50),
+  authRefreshRateLimitMax: (): number => envInt('AUTH_REFRESH_RATE_LIMIT_MAX', 120),
+  // Express 'trust proxy': how many proxy hops to trust for req.ip (which
+  // the rate limiters key on). Production runs behind one proxy hop on
+  // Render, so default to 1 there; locally there is no proxy, and trusting
+  // X-Forwarded-For would let anyone spoof their IP. TRUST_PROXY overrides
+  // with a hop count (0 = trust none).
+  trustProxy: (): number => {
+    const raw = env('TRUST_PROXY');
+    if (raw) {
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+    return env('NODE_ENV') === 'production' ? 1 : 0;
+  },
 };

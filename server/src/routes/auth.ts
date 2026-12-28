@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { config } from '../config.js';
 import { asyncHandler } from '../middleware/errors.js';
 import { authUserId, requireAuth } from '../middleware/auth.js';
+import { ipAndEmailKey, rateLimit } from '../middleware/rateLimit.js';
 import { RefreshToken } from '../models/RefreshToken.js';
 import { User, type UserDoc, type UserFields } from '../models/User.js';
 import { HttpError, unauthorized } from '../utils/httpError.js';
@@ -21,6 +22,29 @@ import {
 // all of the user's sessions (stolen-token detection).
 
 const router = Router();
+
+// Auth endpoints are the brute-force surface, so each is rate limited per
+// IP (login also per IP+email, counting failed attempts only). Limits are
+// env-tunable; see config.ts.
+const registerLimiter = rateLimit({
+  windowMs: config.authRateLimitWindowMs,
+  max: config.authRegisterRateLimitMax,
+});
+const loginIpLimiter = rateLimit({
+  windowMs: config.authRateLimitWindowMs,
+  max: config.authLoginIpRateLimitMax,
+  refundOnSuccess: true,
+});
+const loginLimiter = rateLimit({
+  windowMs: config.authRateLimitWindowMs,
+  max: config.authLoginRateLimitMax,
+  keyGenerator: ipAndEmailKey,
+  refundOnSuccess: true,
+});
+const refreshLimiter = rateLimit({
+  windowMs: config.authRateLimitWindowMs,
+  max: config.authRefreshRateLimitMax,
+});
 
 const registerSchema = z.object({
   name: z.string().trim().min(1, 'Name is required').max(80),
@@ -70,6 +94,7 @@ async function issueSession(res: Response, user: UserDoc): Promise<string> {
 
 router.post(
   '/register',
+  registerLimiter,
   asyncHandler(async (req: Request, res: Response) => {
     const body = registerSchema.parse(req.body);
     const existing = await User.findOne({ email: body.email }).lean();
@@ -94,6 +119,8 @@ router.post(
 
 router.post(
   '/login',
+  loginIpLimiter,
+  loginLimiter,
   asyncHandler(async (req: Request, res: Response) => {
     const body = loginSchema.parse(req.body);
     const user = await User.findOne({ email: body.email });
@@ -109,6 +136,7 @@ router.post(
 
 router.post(
   '/refresh',
+  refreshLimiter,
   asyncHandler(async (req: Request, res: Response) => {
     const token = (req.cookies as Record<string, string> | undefined)?.refreshToken;
     if (!token) throw unauthorized('invalid_refresh_token', 'Session expired. Please log in again.');

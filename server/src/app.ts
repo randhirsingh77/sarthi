@@ -16,6 +16,9 @@ import usageRouter from './routes/usage.js';
 // directly with supertest against an in-memory MongoDB.
 export function createApp(): Express {
   const app = express();
+  // req.ip feeds the auth rate limiters; see config.trustProxy for why
+  // this is a hop count and not blindly true.
+  app.set('trust proxy', config.trustProxy());
 
   app.use(
     cors({
