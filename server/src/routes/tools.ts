@@ -7,7 +7,11 @@ import { Analysis, type AnalysisFields } from '../models/Analysis.js';
 import { collectStream, pickModel } from '../providers/index.js';
 import { estimateCostInr } from '../services/cost.js';
 import { buildResumeJdMessages } from '../services/prompts.js';
-import { assertWithinBudget, recordUsage } from '../services/usage.js';
+import {
+  releaseReservation,
+  reserveDailyBudget,
+  settleReservation,
+} from '../services/usage.js';
 import { HttpError, notFound } from '../utils/httpError.js';
 
 // Resume-vs-JD analyser. The provider is asked for ONLY JSON; parsing is
@@ -84,7 +88,7 @@ router.post(
   asyncHandler(async (req: Request, res: Response) => {
     const userId = authUserId(req);
     const body = resumeJdSchema.parse(req.body ?? {});
-    await assertWithinBudget(userId);
+    const reservation = await reserveDailyBudget(userId);
 
     const { system, user } = buildResumeJdMessages(body);
     // Analysis quality matters more than speed, so route to the strong tier
@@ -103,6 +107,7 @@ router.post(
         temperature: 0.3,
       });
     } catch {
+      await releaseReservation(userId, reservation);
       throw new HttpError(
         502,
         'provider_error',
@@ -125,9 +130,8 @@ router.post(
       model: collected.entry.id,
       costInr,
     });
-    await recordUsage(userId, {
+    await settleReservation(userId, reservation, {
       tokens: collected.promptTokens + collected.completionTokens,
-      requests: 1,
       costInr,
     });
     res.json({ analysis: serializeAnalysis(analysis) });

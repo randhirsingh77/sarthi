@@ -13,7 +13,12 @@ import { approxTokens, estimateCostInr } from '../services/cost.js';
 import { buildSystemPrompt, getBuiltInPreset } from '../services/prompts.js';
 import { CHAT_MODES, truncateHistory, type ChatMode } from '../services/router.js';
 import { deriveTitle } from '../services/title.js';
-import { assertWithinBudget, recordUsage } from '../services/usage.js';
+import {
+  releaseReservation,
+  reserveDailyBudget,
+  settleReservation,
+  type BudgetReservation,
+} from '../services/usage.js';
 import { badRequest, notFound } from '../utils/httpError.js';
 import { initSse, sendSseComment, sendSseEvent } from '../utils/sse.js';
 import { findOwnConversation, serializeMessage } from './conversations.js';
@@ -54,6 +59,7 @@ interface RunStreamOpts {
   classifyMessage: string;
   requestedModel?: string;
   mode?: ChatMode | null;
+  reservation: BudgetReservation;
 }
 
 async function runStream(opts: RunStreamOpts): Promise<void> {
@@ -147,9 +153,8 @@ async function runStream(opts: RunStreamOpts): Promise<void> {
     conversation.totalCostInr =
       Math.round((conversation.totalCostInr + costInr) * 1_000_000) / 1_000_000;
     await conversation.save();
-    const today = await recordUsage(userId, {
+    const today = await settleReservation(userId, opts.reservation, {
       tokens: promptTokens + completionTokens,
-      requests: 1,
       costInr,
     });
 
@@ -164,8 +169,10 @@ async function runStream(opts: RunStreamOpts): Promise<void> {
       });
     }
   } else {
-    // Nothing was generated; still keep the count honest (the user message
-    // may have been saved before the provider failed).
+    // Nothing was generated, so the reserved request goes back; still keep
+    // the message count honest (the user message may have been saved
+    // before the provider failed).
+    await releaseReservation(userId, opts.reservation);
     conversation.messageCount = await Message.countDocuments({
       conversationId: conversation._id,
     });
@@ -205,41 +212,49 @@ router.post(
     const userId = authUserId(req);
     const conversation = await findOwnConversation(userId, req.params.id!);
     const body = sendMessageSchema.parse(req.body ?? {});
-    await assertWithinBudget(userId); // JSON 429 before SSE starts
+    // Reserve before saving anything: JSON 429 before SSE starts, and an
+    // over-budget message is never left sitting in the conversation.
+    const reservation = await reserveDailyBudget(userId);
+    try {
+      const existingCount = await Message.countDocuments({ conversationId: conversation._id });
+      await Message.create({
+        conversationId: conversation._id,
+        userId,
+        role: 'user',
+        content: body.content,
+        mode: body.mode ?? null,
+      });
+      if (existingCount === 0) {
+        // Title derived locally — never burn a provider call on it.
+        conversation.title = deriveTitle(body.content);
+      }
+      if (body.model) conversation.set('model', body.model);
+      conversation.messageCount = existingCount + 1;
+      await conversation.save();
 
-    const existingCount = await Message.countDocuments({ conversationId: conversation._id });
-    await Message.create({
-      conversationId: conversation._id,
-      userId,
-      role: 'user',
-      content: body.content,
-      mode: body.mode ?? null,
-    });
-    if (existingCount === 0) {
-      // Title derived locally — never burn a provider call on it.
-      conversation.title = deriveTitle(body.content);
+      const history = (await loadHistory(conversation._id)).map((m) => ({
+        role: m.role,
+        content: m.content,
+      })) as ChatMessage[];
+      const presetPrompt = await resolvePresetSystemPrompt(userId, conversation.presetId);
+
+      await runStream({
+        req,
+        res,
+        userId,
+        conversation,
+        systemPrompt: buildSystemPrompt({ presetSystemPrompt: presetPrompt, mode: body.mode }),
+        history,
+        classifyMessage: body.content,
+        requestedModel: body.model,
+        mode: body.mode ?? null,
+        reservation,
+      });
+    } catch (err) {
+      // No-op once settled; otherwise the request never produced an answer.
+      await releaseReservation(userId, reservation);
+      throw err;
     }
-    if (body.model) conversation.set('model', body.model);
-    conversation.messageCount = existingCount + 1;
-    await conversation.save();
-
-    const history = (await loadHistory(conversation._id)).map((m) => ({
-      role: m.role,
-      content: m.content,
-    })) as ChatMessage[];
-    const presetPrompt = await resolvePresetSystemPrompt(userId, conversation.presetId);
-
-    await runStream({
-      req,
-      res,
-      userId,
-      conversation,
-      systemPrompt: buildSystemPrompt({ presetSystemPrompt: presetPrompt, mode: body.mode }),
-      history,
-      classifyMessage: body.content,
-      requestedModel: body.model,
-      mode: body.mode ?? null,
-    });
   }),
 );
 
@@ -251,7 +266,6 @@ router.post(
     const userId = authUserId(req);
     const conversation = await findOwnConversation(userId, req.params.id!);
     const body = regenerateSchema.parse(req.body ?? {});
-    await assertWithinBudget(userId);
 
     const messages = await loadHistory(conversation._id);
     const lastUserIndex = messages.map((m) => m.role).lastIndexOf('user');
@@ -265,26 +279,33 @@ router.post(
       content: m.content,
     })) as ChatMessage[];
     const lastUser = messages[lastUserIndex]!;
-    if (body.model) {
-      conversation.set('model', body.model);
-      await conversation.save();
-    }
-    const presetPrompt = await resolvePresetSystemPrompt(userId, conversation.presetId);
+    const reservation = await reserveDailyBudget(userId);
+    try {
+      if (body.model) {
+        conversation.set('model', body.model);
+        await conversation.save();
+      }
+      const presetPrompt = await resolvePresetSystemPrompt(userId, conversation.presetId);
 
-    await runStream({
-      req,
-      res,
-      userId,
-      conversation,
-      systemPrompt: buildSystemPrompt({
-        presetSystemPrompt: presetPrompt,
+      await runStream({
+        req,
+        res,
+        userId,
+        conversation,
+        systemPrompt: buildSystemPrompt({
+          presetSystemPrompt: presetPrompt,
+          mode: (lastUser.mode as ChatMode | null) ?? null,
+        }),
+        history,
+        classifyMessage: lastUser.content,
+        requestedModel: body.model,
         mode: (lastUser.mode as ChatMode | null) ?? null,
-      }),
-      history,
-      classifyMessage: lastUser.content,
-      requestedModel: body.model,
-      mode: (lastUser.mode as ChatMode | null) ?? null,
-    });
+        reservation,
+      });
+    } catch (err) {
+      await releaseReservation(userId, reservation);
+      throw err;
+    }
   }),
 );
 
@@ -299,7 +320,6 @@ router.post(
     const userId = authUserId(req);
     const conversation = await findOwnConversation(userId, req.params.id!);
     const body = transformSchema.parse(req.body ?? {});
-    await assertWithinBudget(userId);
 
     if (!mongoose.isValidObjectId(body.messageId)) throw notFound('Message');
     const target = await Message.findOne({
@@ -312,25 +332,32 @@ router.post(
       throw badRequest('invalid_message', 'Only assistant messages can be transformed');
     }
 
-    const presetPrompt = await resolvePresetSystemPrompt(userId, conversation.presetId);
-    await runStream({
-      req,
-      res,
-      userId,
-      conversation,
-      systemPrompt: buildSystemPrompt({ presetSystemPrompt: presetPrompt, mode: body.mode }),
-      history: [
-        {
-          role: 'user',
-          content:
-            'Rewrite the following answer in the requested style. Keep the same facts, ' +
-            'do not mention that it is a rewrite, and output only the rewritten answer.\n\n' +
-            `---\n${target.content}\n---`,
-        },
-      ],
-      classifyMessage: target.content,
-      mode: body.mode,
-    });
+    const reservation = await reserveDailyBudget(userId);
+    try {
+      const presetPrompt = await resolvePresetSystemPrompt(userId, conversation.presetId);
+      await runStream({
+        req,
+        res,
+        userId,
+        conversation,
+        systemPrompt: buildSystemPrompt({ presetSystemPrompt: presetPrompt, mode: body.mode }),
+        history: [
+          {
+            role: 'user',
+            content:
+              'Rewrite the following answer in the requested style. Keep the same facts, ' +
+              'do not mention that it is a rewrite, and output only the rewritten answer.\n\n' +
+              `---\n${target.content}\n---`,
+          },
+        ],
+        classifyMessage: target.content,
+        mode: body.mode,
+        reservation,
+      });
+    } catch (err) {
+      await releaseReservation(userId, reservation);
+      throw err;
+    }
   }),
 );
 
