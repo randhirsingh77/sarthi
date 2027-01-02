@@ -221,6 +221,104 @@ describe('provider fallback', () => {
     }).rejects.toThrow('bad request');
   });
 
+  it('times out a hung provider and falls back before the first token', async () => {
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    process.env.GROQ_API_KEY = 'test-groq-key';
+    let primarySignal: AbortSignal | undefined;
+    const hung: ProviderAdapter = {
+      provider: 'gemini',
+      async *stream(req) {
+        primarySignal = req.signal;
+        // Accepts the request, never sends anything, ignores its signal.
+        await new Promise(() => undefined);
+        yield { type: 'token' as const, text: 'never' };
+      },
+    };
+    const adapters: Record<string, ProviderAdapter> = {
+      gemini: hung,
+      groq: fakeAdapter('groq', 'ok'),
+    };
+    const events = [];
+    for await (const event of streamWithFallback({
+      entry: findEntry('gemini-flash-lite')!,
+      routed: false,
+      messages: [{ role: 'user', content: 'hi' }],
+      adapterFor: (p) => adapters[p]!,
+      firstTokenTimeoutMs: 20,
+    })) {
+      events.push(event);
+    }
+    const meta = events.find((e) => e.type === 'meta');
+    expect(meta?.type === 'meta' && meta.entry.provider).toBe('groq');
+    expect(events.some((e) => e.type === 'token' && e.text === 'from-groq')).toBe(true);
+    // The hung attempt's fetch signal was aborted, not just abandoned.
+    expect(primarySignal?.aborted).toBe(true);
+  });
+
+  it('surfaces an idle timeout mid-stream instead of hanging', async () => {
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    const stalls: ProviderAdapter = {
+      provider: 'gemini',
+      async *stream() {
+        yield { type: 'token' as const, text: 'partial' };
+        await new Promise(() => undefined);
+        yield { type: 'token' as const, text: 'never' };
+      },
+    };
+    const seen: string[] = [];
+    await expect(async () => {
+      for await (const event of streamWithFallback({
+        entry: findEntry('gemini-flash-lite')!,
+        routed: false,
+        messages: [{ role: 'user', content: 'hi' }],
+        adapterFor: () => stalls,
+        chain: [findEntry('gemini-flash-lite')!],
+        idleTimeoutMs: 20,
+      })) {
+        if (event.type === 'token') seen.push(event.text);
+      }
+    }).rejects.toThrow('timed out waiting for next token');
+    expect(seen).toEqual(['partial']);
+  });
+
+  it('client abort ends a hung stream without falling back', async () => {
+    process.env.GEMINI_API_KEY = 'test-gemini-key';
+    process.env.GROQ_API_KEY = 'test-groq-key';
+    const controller = new AbortController();
+    let groqCalled = false;
+    const hung: ProviderAdapter = {
+      provider: 'gemini',
+      async *stream() {
+        setTimeout(() => controller.abort(), 10);
+        await new Promise(() => undefined);
+        yield { type: 'token' as const, text: 'never' };
+      },
+    };
+    const adapters: Record<string, ProviderAdapter> = {
+      gemini: hung,
+      groq: {
+        provider: 'groq',
+        async *stream() {
+          groqCalled = true;
+          yield { type: 'token' as const, text: 'from-groq' };
+        },
+      },
+    };
+    await expect(async () => {
+      for await (const _event of streamWithFallback({
+        entry: findEntry('gemini-flash-lite')!,
+        routed: false,
+        messages: [{ role: 'user', content: 'hi' }],
+        signal: controller.signal,
+        adapterFor: (p) => adapters[p]!,
+        firstTokenTimeoutMs: 5_000,
+      })) {
+        // consume
+      }
+    }).rejects.toMatchObject({ name: 'AbortError' });
+    expect(groqCalled).toBe(false);
+  });
+
   it('fallback chain has one entry per provider, primary first', () => {
     process.env.GEMINI_API_KEY = 'test-key-not-real';
     process.env.GROQ_API_KEY = 'test-key-not-real';

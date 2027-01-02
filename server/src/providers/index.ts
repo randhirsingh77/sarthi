@@ -17,6 +17,7 @@ import {
   type ProviderEvent,
 } from './types.js';
 import { classifyTier, type RouteContext } from '../services/router.js';
+import { config } from '../config.js';
 import { approxTokens } from '../services/cost.js';
 
 // Selection, smart routing and fallback glue.
@@ -139,6 +140,81 @@ export interface StreamWithFallbackOptions {
   // Injectable for unit tests with fake adapters.
   adapterFor?: (provider: ProviderName) => ProviderAdapter;
   chain?: CatalogEntry[];
+  // Overrides for the config timeouts (tests use tiny values). 0 disables.
+  firstTokenTimeoutMs?: number;
+  idleTimeoutMs?: number;
+}
+
+function abortError(): Error {
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+// One iterator step with a deadline. A provider can accept the connection
+// and then never send anything: without this, the peek below waits forever,
+// the SSE heartbeat keeps the client hanging, and fallback never triggers.
+// On timeout the attempt's signal is aborted (so the underlying fetch is
+// cancelled, not just abandoned) and a retryable ProviderError is thrown —
+// retryable so the pre-first-token path falls back to the next provider.
+// A client abort also ends the wait even if an adapter ignores its signal.
+async function nextWithTimeout(
+  iterator: AsyncIterator<ProviderEvent>,
+  timeoutMs: number,
+  provider: ProviderName,
+  phase: 'first token' | 'next token',
+  attemptController: AbortController,
+  clientSignal?: AbortSignal,
+): Promise<IteratorResult<ProviderEvent>> {
+  const nextPromise = iterator.next();
+  // If the race below settles first (timeout/client abort), the pending
+  // step may still reject later when the abort lands; swallow that copy.
+  nextPromise.catch(() => undefined);
+  if (timeoutMs <= 0 && !clientSignal) return nextPromise;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onClientAbort: (() => void) | undefined;
+  const guards: Array<Promise<never>> = [];
+  if (timeoutMs > 0) {
+    guards.push(
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          attemptController.abort();
+          // Best-effort generator cleanup; never await it, a hung adapter
+          // would hang the cleanup too.
+          void iterator.return?.().catch(() => undefined);
+          reject(
+            new ProviderError(
+              provider,
+              `${provider} timed out waiting for ${phase} (${timeoutMs}ms)`,
+              { retryable: true },
+            ),
+          );
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    );
+  }
+  if (clientSignal) {
+    guards.push(
+      new Promise<never>((_resolve, reject) => {
+        if (clientSignal.aborted) {
+          reject(abortError());
+          return;
+        }
+        onClientAbort = () => reject(abortError());
+        clientSignal.addEventListener('abort', onClientAbort, { once: true });
+      }),
+    );
+  }
+  try {
+    return await Promise.race([nextPromise, ...guards]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (clientSignal && onClientAbort) {
+      clientSignal.removeEventListener('abort', onClientAbort);
+    }
+  }
 }
 
 // Streams tokens, falling back to the next provider on a retryable error
@@ -152,37 +228,74 @@ export async function* streamWithFallback(
   const chain = opts.chain ?? buildFallbackChain(opts.entry);
   let lastError: unknown = null;
 
+  const firstTokenTimeoutMs = opts.firstTokenTimeoutMs ?? config.providerFirstTokenTimeoutMs();
+  const idleTimeoutMs = opts.idleTimeoutMs ?? config.providerIdleTimeoutMs();
+
   for (let attempt = 0; attempt < chain.length; attempt += 1) {
     const entry = chain[attempt]!;
     if (entry.provider === 'auto') continue;
     const messages = typeof opts.messages === 'function' ? opts.messages(entry) : opts.messages;
     const adapter = adapterFor(entry.provider);
-    const iterator = adapter
-      .stream({ entry, messages, signal: opts.signal, temperature: opts.temperature })
-      [Symbol.asyncIterator]();
-
-    // Peek the first event: a retryable failure here means nothing was
-    // shown to the user yet, so falling back is invisible and safe.
-    let first: IteratorResult<ProviderEvent>;
+    // Per-attempt signal: a timeout (or the client going away) cancels this
+    // provider's fetch without poisoning the signal for the next attempt.
+    const attemptController = new AbortController();
+    const forwardAbort = () => attemptController.abort();
+    if (opts.signal) {
+      if (opts.signal.aborted) attemptController.abort();
+      else opts.signal.addEventListener('abort', forwardAbort, { once: true });
+    }
     try {
-      first = await iterator.next();
-    } catch (err) {
-      if (isAbortError(err)) throw err;
-      lastError = err;
-      const retryable = err instanceof ProviderError && err.retryable;
-      if (retryable && attempt < chain.length - 1) continue;
-      throw err;
-    }
+      const iterator = adapter
+        .stream({
+          entry,
+          messages,
+          signal: attemptController.signal,
+          temperature: opts.temperature,
+        })
+        [Symbol.asyncIterator]();
 
-    yield { type: 'meta', entry, routed: opts.routed || attempt > 0 };
-    if (!first.done && first.value) yield first.value;
-    // From here on, failures are mid-stream: surface them to the caller.
-    for (;;) {
-      const next = await iterator.next();
-      if (next.done) break;
-      yield next.value;
+      // Peek the first event: a retryable failure here means nothing was
+      // shown to the user yet, so falling back is invisible and safe. The
+      // first-token timeout makes a hung provider a retryable failure too.
+      let first: IteratorResult<ProviderEvent>;
+      try {
+        first = await nextWithTimeout(
+          iterator,
+          firstTokenTimeoutMs,
+          entry.provider,
+          'first token',
+          attemptController,
+          opts.signal,
+        );
+      } catch (err) {
+        if (isAbortError(err)) throw err;
+        lastError = err;
+        const retryable = err instanceof ProviderError && err.retryable;
+        if (retryable && attempt < chain.length - 1) continue;
+        throw err;
+      }
+
+      yield { type: 'meta', entry, routed: opts.routed || attempt > 0 };
+      if (!first.done && first.value) yield first.value;
+      // From here on, failures are mid-stream: surface them to the caller.
+      // The idle timeout still applies, so a stream that stalls after some
+      // tokens ends with an error instead of hanging on the heartbeat.
+      for (;;) {
+        const next = await nextWithTimeout(
+          iterator,
+          idleTimeoutMs,
+          entry.provider,
+          'next token',
+          attemptController,
+          opts.signal,
+        );
+        if (next.done) break;
+        yield next.value;
+      }
+      return;
+    } finally {
+      if (opts.signal) opts.signal.removeEventListener('abort', forwardAbort);
     }
-    return;
   }
   throw lastError ?? new ProviderError('none', 'No AI provider is available');
 }

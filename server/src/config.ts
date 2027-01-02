@@ -34,6 +34,12 @@ export const config = {
   dailyTokenBudget: (): number => envInt('DAILY_TOKEN_BUDGET', 200_000),
   dailyRequestBudget: (): number => envInt('DAILY_REQUEST_BUDGET', 100),
   isProduction: (): boolean => env('NODE_ENV') === 'production',
+  // Provider stream timeouts (providers/index.ts). A provider that accepts
+  // the connection but never sends a first token would otherwise hang the
+  // chat (and block fallback) forever; likewise a stream that stalls
+  // mid-answer. 0 disables that timeout.
+  providerFirstTokenTimeoutMs: (): number => envInt('PROVIDER_FIRST_TOKEN_TIMEOUT_MS', 30_000),
+  providerIdleTimeoutMs: (): number => envInt('PROVIDER_IDLE_TIMEOUT_MS', 60_000),
   // Auth rate limits (middleware/rateLimit.ts). Window shared by all auth
   // limiters; a max of 0 disables that limiter.
   authRateLimitWindowMs: (): number => envInt('AUTH_RATE_LIMIT_WINDOW_MS', 15 * 60 * 1000),
